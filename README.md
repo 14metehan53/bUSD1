@@ -2,7 +2,7 @@
 
 # Backed USD One `bUSD1`
 
-Dışsal teminatlı, aşırı teminatlandırılmış, yönetişimsiz ve ABD dolarına (USD) sabitlenmiş merkeziyetsiz bir stablecoin.
+Dışsal, aşırı teminatlı, yönetişimsiz ve USD'ye dayalı merkeziyetsiz bir stablecoin.
 
 `Solidity` · `Foundry` · `OpenZeppelin` · `Chainlink Data Feeds`
 
