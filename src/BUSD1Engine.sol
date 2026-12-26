@@ -22,6 +22,8 @@ contract BUSD1Engine is ReentrancyGuard {
     error BUSD1Engine__TransferFailed();
     error BUSD1Engine__BreaksHealthFactor(uint256 healthFactor);
     error BUSD1Engine__MintFailed();
+    error BUSD1Engine__HealthFactorOk();
+    error BUSD1Engine__HealthFactorNotImproved();
 
     /*//////////////////////////////////////////////////////////////
                             STATE VARIABLES
@@ -31,6 +33,7 @@ contract BUSD1Engine is ReentrancyGuard {
     uint256 private constant LIQUIDATION_THRESHOLD = 50;
     uint256 private constant LIQUIDATION_PRECISION = 100;
     uint256 private constant MIN_HEALTH_FACTOR = 1e18;
+    uint256 private constant LIQUIDATION_BONUS = 10;
 
     mapping(address token => address priceFeed) private s_priceFeeds;
     mapping(address user => mapping(address token => uint256 amount)) private s_collateralDeposited;
@@ -43,6 +46,9 @@ contract BUSD1Engine is ReentrancyGuard {
                                  EVENTS
     //////////////////////////////////////////////////////////////*/
     event CollateralDeposited(address indexed user, address indexed token, uint256 indexed amount);
+    event CollateralRedeemed(
+        address indexed redeemedFrom, address indexed redeemedTo, address indexed token, uint256 amount
+    );
 
     /*//////////////////////////////////////////////////////////////
                                MODIFIERS
@@ -94,7 +100,7 @@ contract BUSD1Engine is ReentrancyGuard {
      * @param amountCollateral The amount of collateral to deposit
      */
     function depositCollateral(address tokenCollateralAddress, uint256 amountCollateral)
-        external
+        public
         isAllowedToken(tokenCollateralAddress)
         moreThanZero(amountCollateral)
         nonReentrant
@@ -109,11 +115,53 @@ contract BUSD1Engine is ReentrancyGuard {
         }
     }
 
-    function redeemCollateralForBusd1() external {}
+    /**
+     *
+     * @param tokenCollateralAddress the address of the token to deposit as collateral
+     * @param amountCollateral The amount of collateral to deposit
+     * @param amountBusd1ToMint The amount of bUSD1 to mint
+     * @notice This function will deposit your collateral and mint bUSD1 in one transaction
+     */
+    function depositCollateralAndMintBusd1(
+        address tokenCollateralAddress,
+        uint256 amountCollateral,
+        uint256 amountBusd1ToMint
+    ) external {
+        depositCollateral(tokenCollateralAddress, amountCollateral);
+        mintBusd1(amountBusd1ToMint);
+    }
 
-    function redeemCollateral() external {}
+    function redeemCollateralForBusd1(
+        address tokenCollateralAddress,
+        uint256 amountCollateral,
+        uint256 amountBusd1ToBurn
+    ) external {
+        burnBusd1(amountBusd1ToBurn);
+        redeemCollateral(tokenCollateralAddress, amountCollateral);
+    }
 
-    function mintBusd1(uint256 amountBusd1ToMint) external moreThanZero(amountBusd1ToMint) nonReentrant {
+    function redeemCollateral(address tokenCollateralAddress, uint256 amountCollateral)
+        public
+        moreThanZero(amountCollateral)
+        nonReentrant
+    {
+        _redeemCollateral(tokenCollateralAddress, amountCollateral, msg.sender, msg.sender);
+        _revertIfHealthFactorIsBroken(msg.sender);
+    }
+
+    function _redeemCollateral(address tokenCollateralAddress, uint256 amountCollateral, address from, address to)
+        private
+    {
+        s_collateralDeposited[from][tokenCollateralAddress] -= amountCollateral;
+        emit CollateralRedeemed(from, to, tokenCollateralAddress, amountCollateral);
+
+        bool success = IERC20(tokenCollateralAddress).transfer(to, amountCollateral);
+        if (!success) {
+            revert BUSD1Engine__TransferFailed();
+        }
+    }
+
+    function mintBusd1(uint256 amountBusd1ToMint) public moreThanZero(amountBusd1ToMint) nonReentrant {
         s_Busd1Minted[msg.sender] += amountBusd1ToMint;
 
         _revertIfHealthFactorIsBroken(msg.sender);
@@ -124,9 +172,48 @@ contract BUSD1Engine is ReentrancyGuard {
         }
     }
 
-    function burnBusd1() external {}
+    function burnBusd1(uint256 amount) public moreThanZero(amount) {
+        _burnBusd1(amount, msg.sender, msg.sender);
+        _revertIfHealthFactorIsBroken(msg.sender);
+    }
 
-    function liquidate() external {}
+    function _burnBusd1(uint256 amountBusd1ToBurn, address onBehalfOf, address busd1From) private {
+        s_Busd1Minted[onBehalfOf] -= amountBusd1ToBurn;
+
+        bool success = i_busd1.transferFrom(busd1From, address(this), amountBusd1ToBurn);
+        if (!success) {
+            revert BUSD1Engine__TransferFailed();
+        }
+
+        i_busd1.burn(amountBusd1ToBurn);
+    }
+
+    function liquidate(address collateral, address user, uint256 debtToCover)
+        external
+        moreThanZero(debtToCover)
+        nonReentrant
+    {
+        uint256 startingUserHealthFactor = _healthFactor(user);
+
+        if (startingUserHealthFactor >= MIN_HEALTH_FACTOR) {
+            revert BUSD1Engine__HealthFactorOk();
+        }
+
+        uint256 tokenAmountFromDebtCovered = getTokenAmountFromUsd(collateral, debtToCover);
+        uint256 bonusCollateral = (tokenAmountFromDebtCovered * LIQUIDATION_BONUS) / LIQUIDATION_PRECISION;
+        uint256 totalCollateralRedeemed = tokenAmountFromDebtCovered + bonusCollateral;
+
+        _redeemCollateral(collateral, totalCollateralRedeemed, user, msg.sender);
+        _burnBusd1(debtToCover, user, msg.sender);
+
+        uint256 endingUserHealthFactor = _healthFactor(user);
+
+        if (endingUserHealthFactor <= startingUserHealthFactor) {
+            revert BUSD1Engine__HealthFactorNotImproved();
+        }
+
+        _revertIfHealthFactorIsBroken(msg.sender);
+    }
 
     /*//////////////////////////////////////////////////////////////
                    PRIVATE & INTERNAL VIEW FUNCTIONS
@@ -187,6 +274,13 @@ contract BUSD1Engine is ReentrancyGuard {
          * ((3000 * 10^8) * 10^10 * 10^18) / 10^18
          */
         return ((uint256(price) * ADDITIONAL_FEED_PRECISION) * amount) / PRECISION;
+    }
+
+    function getTokenAmountFromUsd(address token, uint256 usdAmountInWei) public view returns (uint256) {
+        AggregatorV3Interface priceFeed = AggregatorV3Interface(s_priceFeeds[token]);
+        (, int256 price,,,) = priceFeed.latestRoundData();
+
+        return (usdAmountInWei * PRECISION) / (uint256(price) * ADDITIONAL_FEED_PRECISION);
     }
 
     function getHealthFactor() external view {}
